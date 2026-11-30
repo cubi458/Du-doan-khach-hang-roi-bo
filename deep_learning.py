@@ -44,7 +44,7 @@ def _build_lstm(torch: Any, category_counts: list[int], config: dict[str, Any]):
                 bidirectional=True,
             )
             self.classifier = nn.Sequential(
-                nn.Linear(hidden_dim * 2, hidden_dim),
+                nn.Linear(hidden_dim * 4, hidden_dim),
                 nn.ReLU(),
                 nn.Dropout(float(params["dropout"])),
                 nn.Linear(hidden_dim, 1),
@@ -57,8 +57,10 @@ def _build_lstm(torch: Any, category_counts: list[int], config: dict[str, Any]):
                 for i, projection in enumerate(self.num_projections)
             )
             sequence = torch.stack(tokens, dim=1)
-            _, (hidden, _) = self.lstm(sequence)
-            pooled = torch.cat((hidden[-2], hidden[-1]), dim=1)
+            sequence_output, _ = self.lstm(sequence)
+            average_pool = sequence_output.mean(dim=1)
+            max_pool = sequence_output.max(dim=1).values
+            pooled = torch.cat((average_pool, max_pool), dim=1)
             return self.classifier(pooled).squeeze(-1)
 
     return TabularBiLSTM()
