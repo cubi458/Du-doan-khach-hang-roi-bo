@@ -7,3 +7,4 @@ xgboost==3.4.1
 lightgbm
 torch>=2.0
 tab-transformer-pytorch
+transformers==5.22.1

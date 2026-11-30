@@ -17,6 +17,7 @@ from deep_learning import (
     predict_churn,
     predict_churn_batch,
 )
+from churn_text_model import load_churn_text_bundle, predict_churn_text_batch
 
 
 ROOT = Path(__file__).resolve().parent
@@ -481,6 +482,7 @@ def build_model_registry(
     models: dict[str, Any],
     neural_bundle: dict[str, Any] | None,
     logreg_svm_bundle: dict[str, Any] | None = None,
+    churn_text_features: list[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Register each model with its required CSV columns and one batch-scoring callback."""
     registry: dict[str, dict[str, Any]] = {}
@@ -506,7 +508,119 @@ def build_model_registry(
                     logreg_svm_bundle, model_name, frame
                 ),
             }
+    if churn_text_features:
+        name = "BERT Churn Classifier"
+        registry[name] = {
+            "columns": [canonical_feature(column) for column in churn_text_features],
+            "score_csv": lambda frame: score_lazy_churn_text_csv(churn_text_features, frame),
+        }
     return registry
+
+
+def score_lazy_churn_text_csv(input_features: list[str], frame: pd.DataFrame) -> pd.DataFrame:
+    with st.spinner(
+        "Đang tải BERT và dự đoán CSV…" if language != "English" else "Loading BERT and scoring CSV…"
+    ):
+        bundle = load_bert_churn_model(tuple(input_features))
+        progress_text = "Tiến độ BERT" if language != "English" else "BERT progress"
+        progress = st.progress(0.0, text=progress_text)
+        try:
+            return predict_churn_text_batch(
+                bundle,
+                frame,
+                progress_callback=lambda done, total: progress.progress(
+                    done / total,
+                    text=f"{progress_text}: {done:,}/{total:,} batches",
+                ),
+            )
+        finally:
+            progress.empty()
+
+
+def render_churn_text_single_predictor(
+    input_features: list[str] | None,
+    load_error: str,
+    metadata: dict[str, Any] | None,
+) -> None:
+    """Render a customer input form for the saved BERT churn classifier."""
+    st.markdown("### Dự đoán bằng BERT" if language != "English" else "### Predict with BERT Churn Classifier")
+    st.caption(
+        "Nhập thông tin khách hàng để xem xác suất và kết luận rời mạng."
+        if language != "English"
+        else "Enter customer and service details to see the churn probability and decision."
+    )
+    if input_features is None:
+        st.warning(
+            ("Không tải được mô hình BERT: " if language != "English" else "Could not load BERT churn model: ")
+            + load_error
+        )
+        return
+    if metadata is None:
+        st.warning(
+            "Cần metadata đầu vào trong Logreg_n_SVM/model_metadata.json để hiển thị form."
+            if language != "English"
+            else "Input metadata from Logreg_n_SVM/model_metadata.json is required for this form."
+        )
+        return
+
+    category_options = metadata["categorical_options"]
+    numerical_ranges = metadata["numerical_ranges"]
+    raw_record: dict[str, Any] = {}
+    with st.form("bert_churn_single_input"):
+        input_columns = st.columns(4)
+        for index, feature in enumerate(input_features):
+            label = FEATURE_LABELS_VI.get(canonical_feature(feature), feature.replace("_", " ").title()) if language != "English" else feature
+            with input_columns[index % len(input_columns)]:
+                if feature in category_options:
+                    raw_record[feature] = st.selectbox(
+                        label,
+                        category_options[feature],
+                        key=f"bert_churn_cat_{canonical_feature(feature)}",
+                    )
+                else:
+                    ranges = numerical_ranges[feature]
+                    raw_record[feature] = st.number_input(
+                        label,
+                        min_value=float(ranges["min"]),
+                        max_value=float(ranges["max"]),
+                        value=float(ranges["median"]),
+                        step=1.0 if feature in {"Tenure Months", "CLTV"} else 0.01,
+                        key=f"bert_churn_num_{canonical_feature(feature)}",
+                    )
+        submitted = st.form_submit_button(
+            "Dự đoán churn" if language != "English" else "Predict churn",
+            type="primary",
+            use_container_width=True,
+        )
+
+    if submitted:
+        try:
+            with st.spinner("Đang tải BERT và dự đoán…" if language != "English" else "Loading BERT and predicting…"):
+                bundle = load_bert_churn_model(tuple(input_features))
+                scored = predict_churn_text_batch(bundle, pd.DataFrame([raw_record])).iloc[0]
+            result_cols = st.columns([1, 2])
+            result_cols[0].metric(
+                "Xác suất churn" if language != "English" else "Churn probability",
+                f"{scored['Churn probability']:.1%}",
+            )
+            if scored["Prediction"] == 1:
+                result_cols[1].error(
+                    "Dự đoán: Rời mạng (Churn)" if language != "English" else "Predicted: Churn"
+                )
+            else:
+                result_cols[1].success(
+                    "Dự đoán: Không rời mạng" if language != "English" else "Predicted: Not churn"
+                )
+            st.progress(
+                float(scored["Churn probability"]),
+                text=(
+                    f"Ngưỡng phân loại: {float(scored['Decision threshold']):.1%}"
+                    if language != "English"
+                    else f"Classification threshold: {float(scored['Decision threshold']):.1%}"
+                ),
+            )
+        except Exception as exc:
+            st.error(("Dự đoán thất bại: " if language != "English" else "Prediction failed: ") + str(exc))
 
 
 def render_neural_single_predictor(neural_bundle: dict[str, Any] | None, neural_error: str) -> None:
@@ -697,6 +811,11 @@ def load_deep_models() -> dict[str, Any]:
     return load_neural_bundle()
 
 
+@st.cache_resource(show_spinner="Loading BERT churn model…")
+def load_bert_churn_model(input_features: tuple[str, ...]) -> dict[str, Any]:
+    return load_churn_text_bundle(input_features)
+
+
 neural_bundle = None
 neural_error = ""
 try:
@@ -707,7 +826,19 @@ except ModuleNotFoundError as exc:
 except Exception as exc:
     neural_error = str(exc)
 
-model_registry = build_model_registry(models, neural_bundle, logreg_svm_bundle)
+bert_churn_features = None
+bert_churn_error = ""
+if not logreg_svm_metadata:
+    bert_churn_error = "Input feature metadata is unavailable."
+elif not all((ROOT / "churn_model" / name).exists() for name in ("config.json", "model.pth", "preprocess.joblib")):
+    bert_churn_error = "Missing one or more files in churn_model/."
+else:
+    bert_churn_features = list(logreg_svm_metadata["raw_input_features"])
+
+if bert_churn_error:
+    load_errors["BERT Churn Classifier"] = bert_churn_error
+
+model_registry = build_model_registry(models, neural_bundle, logreg_svm_bundle, bert_churn_features)
 
 st.markdown(
     f"""
@@ -748,6 +879,7 @@ with st.sidebar:
 if mode == tr("Single record"):
     render_neural_single_predictor(neural_bundle, neural_error)
     render_logreg_svm_single_predictor(logreg_svm_bundle, logreg_svm_errors)
+    render_churn_text_single_predictor(bert_churn_features, bert_churn_error, logreg_svm_metadata)
 
 if not model_registry:
     st.error(tr("No model could be loaded. Install the packages in `requirements.txt` and keep the three `.joblib` files beside `app.py`."))
