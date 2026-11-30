@@ -4,10 +4,17 @@ from pathlib import Path
 from typing import Any
 
 import joblib
+import numpy as np
 import pandas as pd
 import streamlit as st
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
-from deep_learning import CAT_COLUMNS, NUM_COLUMNS, load_neural_bundle, predict_churn
+from deep_learning import (
+    CAT_COLUMNS,
+    NUM_COLUMNS,
+    load_neural_bundle,
+    predict_churn,
+    predict_churn_batch,
+)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -272,79 +279,77 @@ def prepare_csv_features(frame: pd.DataFrame, schema: list[str]) -> pd.DataFrame
     return prepared
 
 
-def extract_actual_labels(frame: pd.DataFrame) -> pd.Series | None:
-    """Read the ground-truth churn target when the uploaded CSV includes it."""
-    if "churn_value" in frame.columns:
-        return pd.to_numeric(frame["churn_value"], errors="coerce")
-    if "churn_label" in frame.columns:
-        labels = frame["churn_label"].astype("string").str.strip().str.casefold()
-        return labels.map({"yes": 1, "no": 0, "1": 1, "0": 0})
-    return None
+def is_churn_class(value: Any) -> bool:
+    text = str(value).strip().casefold()
+    if text in {"1", "yes", "true", "churn"}:
+        return True
+    if text in {"0", "no", "false", "not churn", "no churn"}:
+        return False
+    try:
+        return float(text) == 1.0
+    except ValueError:
+        return False
 
 
-models, load_errors = load_models()
+def score_classic_csv(model: Any, frame: pd.DataFrame) -> pd.DataFrame:
+    """Adapt a classic estimator to the common CSV prediction result schema."""
+    schema = [canonical_feature(column) for column in model_columns(model)]
+    prepared = prepare_csv_features(frame, schema)
+    if prepared.isna().any().any():
+        raise ValueError("Required model input has missing or non-numeric values.")
+
+    raw = score_model(model, prepared)
+    classes = list(getattr(model, "classes_", []))
+    churn_probability = pd.Series(np.nan, index=raw.index, dtype="float64")
+    if classes:
+        churn_index = next((i for i, label in enumerate(classes) if is_churn_class(label)), None)
+        if churn_index is not None:
+            probability_column = f"Class {classes[churn_index]} probability"
+            if probability_column in raw:
+                churn_probability = pd.to_numeric(raw[probability_column], errors="coerce")
+
+    predictions = pd.Series(raw["Prediction"], index=raw.index)
+    binary_predictions = predictions.map(lambda value: 1 if is_churn_class(value) else 0).astype("int64")
+    return pd.DataFrame({
+        "Prediction": binary_predictions,
+        "Decision": np.where(binary_predictions.eq(1), "Churn", "Not churn"),
+        "Churn probability": churn_probability,
+        "Not churn probability": 1.0 - churn_probability,
+        "Decision threshold": np.nan,
+    }, index=frame.index)
 
 
-@st.cache_resource(show_spinner="Loading Transformer and LSTM…")
-def load_deep_models() -> dict[str, Any]:
-    return load_neural_bundle()
+def build_model_registry(models: dict[str, Any], neural_bundle: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Register each model with its required CSV columns and one batch-scoring callback."""
+    registry: dict[str, dict[str, Any]] = {}
+    for name, estimator in models.items():
+        registry[name] = {
+            "columns": [canonical_feature(column) for column in model_columns(estimator)],
+            "score_csv": lambda frame, estimator=estimator: score_classic_csv(estimator, frame),
+        }
+    if neural_bundle is not None:
+        for name in neural_bundle["models"]:
+            registry[name] = {
+                "columns": [canonical_feature(column) for column in CAT_COLUMNS + NUM_COLUMNS],
+                "score_csv": lambda frame, model_name=name: predict_churn_batch(neural_bundle, model_name, frame),
+            }
+    return registry
 
 
-neural_bundle = None
-neural_error = ""
-try:
-    neural_bundle = load_deep_models()
-except ModuleNotFoundError as exc:
-    missing_module = exc.name or "required package"
-    neural_error = f"Missing dependency: {missing_module}"
-except Exception as exc:
-    neural_error = str(exc)
-
-st.markdown(
-    f"""
-    <div class="hero">
-      <div class="eyebrow">{tr('Machine learning · interactive demo')}</div>
-      <h1>{tr('Telecom churn lab')}</h1>
-      <p>{tr('Run predictions with the trained XGBoost, Random Forest, and LightGBM models. Try a sample record or score a CSV.')}</p>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-
-if load_errors:
-    with st.expander(tr("Model loading details"), expanded=not models):
-        for name, error in load_errors.items():
-            if name == "XGBoost" and "input stream corrupted" in error.lower():
-                message_en = "**XGBoost:** The installed runtime cannot deserialize the Booster in this `.joblib`. Export it as `.json`/`.ubj` from the training environment."
-                message_vi = "**XGBoost:** XGBoost hiện tại không thể giải mã Booster trong file `.joblib`. Hãy xuất Booster thành `.json`/`.ubj` từ môi trường huấn luyện."
-                st.error(message_vi if language != "English" else message_en)
-            else:
-                st.error(f"**{name}:** {tr('Could not load model:')} {error}")
-
-st.markdown("### Dự đoán bằng Transformer & LSTM" if language != "English" else "### Predict with Transformer & LSTM")
-st.caption(
-    "Nhập thông tin khách hàng để xem xác suất rời mạng và nhãn phân loại." if language != "English"
-    else "Enter customer details to see the churn probability and predicted class."
-)
-
-if neural_bundle is None:
-    if "Missing dependency: torch" in neural_error:
-        st.warning(
-            "Môi trường đang chạy chưa cài PyTorch. Cài bằng `python -m pip install -r requirements.txt` rồi khởi động lại Streamlit. Nếu dùng Streamlit Cloud, hãy đẩy `requirements.txt` lên nhánh triển khai và Reboot app." if language != "English"
-            else "PyTorch is missing from this app environment. Run `python -m pip install -r requirements.txt` and restart Streamlit. On Streamlit Cloud, push `requirements.txt` to the deployed branch and reboot the app."
-        )
-        st.code("python -m pip install -r requirements.txt", language="bash")
-    elif "Missing dependency: tab_transformer_pytorch" in neural_error:
-        st.warning(
-            "Thiếu package tab-transformer-pytorch. Hãy triển khai commit mới có `requirements.txt` rồi Reboot app." if language != "English"
-            else "The tab-transformer-pytorch package is missing. Deploy the commit containing the updated `requirements.txt`, then reboot the app."
-        )
-    else:
+def render_neural_single_predictor(neural_bundle: dict[str, Any] | None, neural_error: str) -> None:
+    """Render the one-customer neural form only in single-record mode."""
+    st.markdown("### Dự đoán bằng Transformer & LSTM" if language != "English" else "### Predict with Transformer & LSTM")
+    st.caption(
+        "Nhập thông tin khách hàng để xem xác suất rời mạng và nhãn phân loại." if language != "English"
+        else "Enter customer details to see the churn probability and predicted class."
+    )
+    if neural_bundle is None:
         st.warning(
             ("Không tải được mô hình deep learning: " if language != "English" else "Could not load deep learning models: ")
             + neural_error
         )
-else:
+        return
+
     model_options = list(neural_bundle["models"])
     picked_dl_model = st.selectbox(
         "Chọn mô hình" if language != "English" else "Choose a model",
@@ -407,11 +412,78 @@ else:
         except Exception as exc:
             st.error(("Không thể dự đoán: " if language != "English" else "Prediction failed: ") + str(exc))
 
-if not models:
-    if neural_bundle is None:
-        st.error(tr("No model could be loaded. Install the packages in `requirements.txt` and keep the three `.joblib` files beside `app.py`."))
+
+def extract_actual_labels(frame: pd.DataFrame) -> pd.Series | None:
+    """Read the ground-truth churn target when the uploaded CSV includes it."""
+    if "churn_value" in frame.columns:
+        return pd.to_numeric(frame["churn_value"], errors="coerce")
+    if "churn_label" in frame.columns:
+        labels = frame["churn_label"].astype("string").str.strip().str.casefold()
+        return labels.map({"yes": 1, "no": 0, "1": 1, "0": 0})
+    return None
+
+
+models, load_errors = load_models()
+
+
+@st.cache_resource(show_spinner="Loading Transformer and LSTM…")
+def load_deep_models() -> dict[str, Any]:
+    return load_neural_bundle()
+
+
+neural_bundle = None
+neural_error = ""
+try:
+    neural_bundle = load_deep_models()
+except ModuleNotFoundError as exc:
+    missing_module = exc.name or "required package"
+    neural_error = f"Missing dependency: {missing_module}"
+except Exception as exc:
+    neural_error = str(exc)
+
+model_registry = build_model_registry(models, neural_bundle)
+
+st.markdown(
+    f"""
+    <div class="hero">
+      <div class="eyebrow">{tr('Machine learning · interactive demo')}</div>
+      <h1>{tr('Telecom churn lab')}</h1>
+      <p>{tr('Run predictions with the trained XGBoost, Random Forest, and LightGBM models. Try a sample record or score a CSV.')}</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+if load_errors:
+    with st.expander(tr("Model loading details"), expanded=not models):
+        for name, error in load_errors.items():
+            if name == "XGBoost" and "input stream corrupted" in error.lower():
+                message_en = "**XGBoost:** The installed runtime cannot deserialize the Booster in this `.joblib`. Export it as `.json`/`.ubj` from the training environment."
+                message_vi = "**XGBoost:** XGBoost hiện tại không thể giải mã Booster trong file `.joblib`. Hãy xuất Booster thành `.json`/`.ubj` từ môi trường huấn luyện."
+                st.error(message_vi if language != "English" else message_en)
+            else:
+                st.error(f"**{name}:** {tr('Could not load model:')} {error}")
+
+with st.sidebar:
+    st.markdown(f"### {tr('Run a prediction')}")
+    mode = st.radio(tr("Input method"), [tr("Single record"), tr("CSV batch")], horizontal=False)
+    compare_label = tr("Compare all available models")
+    if mode == tr("Single record"):
+        selection = st.selectbox(tr("Model"), [compare_label, *models.keys()])
     else:
-        st.info("Các mô hình cổ điển chưa tải được; phần dự đoán Transformer/LSTM ở trên vẫn dùng được." if language != "English" else "The classic models did not load; the Transformer/LSTM demo above is available.")
+        selection = compare_label
+    st.divider()
+    st.caption(
+        "CSV nhận dữ liệu gốc hoặc dữ liệu danh mục đã mã hóa." if mode == tr("CSV batch") and language != "English"
+        else "Upload raw categories or model-ready encoded values." if mode == tr("CSV batch")
+        else tr("Input values must use the same numeric encoding and feature units used when the models were trained.")
+    )
+
+if mode == tr("Single record"):
+    render_neural_single_predictor(neural_bundle, neural_error)
+
+if not model_registry:
+    st.error(tr("No model could be loaded. Install the packages in `requirements.txt` and keep the three `.joblib` files beside `app.py`."))
     st.stop()
 
 summary = st.columns(3)
@@ -430,22 +502,23 @@ for slot, name in zip(summary, MODEL_FILES):
         slot.markdown(f'<div class="metric-card"><div class="metric-label">{name}</div><div class="metric-value">{tr("Unavailable")}</div></div>', unsafe_allow_html=True)
 
 st.write("")
-with st.sidebar:
-    st.markdown(f"### {tr('Run a prediction')}")
-    mode = st.radio(tr("Input method"), [tr("Single record"), tr("CSV batch")], horizontal=False)
-    compare_label = tr("Compare all available models")
-    selection = st.selectbox(tr("Model"), [compare_label, *models.keys()])
-    st.divider()
-    st.caption(tr("Input values must use the same numeric encoding and feature units used when the models were trained."))
-
 if selection == compare_label:
     chosen_models = models
-else:
+elif selection in models:
     chosen_models = {selection: models[selection]}
+else:
+    chosen_models = {}
 
 all_schemas = {name: [canonical_feature(column) for column in model_columns(model)] for name, model in chosen_models.items()}
-schema = all_schemas[next(iter(all_schemas))]
-schemas_match = all(len(columns) == len(schema) and set(columns) == set(schema) for columns in all_schemas.values())
+if all_schemas:
+    schema = all_schemas[next(iter(all_schemas))]
+    schemas_match = all(len(columns) == len(schema) and set(columns) == set(schema) for columns in all_schemas.values())
+elif selection in model_registry:
+    schema = model_registry[selection]["columns"]
+    schemas_match = True
+else:
+    schema = next(iter(model_registry.values()))["columns"] if model_registry else KNOWN_FEATURES.copy()
+    schemas_match = False
 
 if mode == tr("Single record"):
     st.subheader(tr("Enter model input"))
@@ -496,108 +569,167 @@ if mode == tr("Single record"):
 
 else:
     st.subheader(tr("Score a CSV file"))
-    st.markdown(tr("Upload the original training CSV or a model-ready CSV. The app selects the 20 model features, encodes text categories from the training data, ignores extra columns such as churn labels, and fills blank Total Charges with 0 only when Tenure Months is 0."))
-    template = pd.DataFrame([{feature: 0 for feature in schema}]).to_csv(index=False).encode("utf-8")
+    st.markdown(
+        "Tải CSV dữ liệu gốc hoặc CSV đã mã hóa. Cùng một file có thể chấm bằng một hay nhiều mô hình; kết quả gồm xác suất churn, nhãn dự đoán và cột đầu vào." if language != "English"
+        else "Upload the original raw CSV or an encoded model-ready CSV. Score one or more models from the same file; results include churn probability, predicted label, and the original input columns."
+    )
+    available_csv_models = list(model_registry)
+    if neural_bundle is None and neural_error:
+        st.warning(
+            ("Transformer/LSTM chưa sẵn sàng: " if language != "English" else "Transformer/LSTM unavailable: ")
+            + neural_error
+        )
+    selected_csv_models = st.multiselect(
+        "Chọn mô hình để chạy" if language != "English" else "Models to run",
+        options=available_csv_models,
+        default=available_csv_models,
+        key="csv_model_selection",
+        help="Mặc định chạy tất cả mô hình đã nạp thành công." if language != "English" else "All successfully loaded models are selected by default.",
+    )
+    if selected_csv_models:
+        st.caption(("Sẽ chạy: " if language != "English" else "Will run: ") + ", ".join(selected_csv_models))
+    else:
+        st.info("Hãy chọn ít nhất một mô hình." if language != "English" else "Select at least one model.")
+    selected_csv_specs = {name: model_registry[name] for name in selected_csv_models if name in model_registry}
+    required_csv_columns = list(dict.fromkeys(
+        column for spec in selected_csv_specs.values() for column in spec["columns"]
+    ))
+
+    template_row: dict[str, Any] = {feature: 0 for feature in required_csv_columns}
+    for column, categories in zip(CAT_COLUMNS, neural_bundle["categories"] if neural_bundle else []):
+        canonical = canonical_feature(column)
+        if canonical in template_row and categories:
+            template_row[canonical] = categories[0]
+    for column, categories in training_category_maps().items():
+        if column in template_row and template_row[column] == 0 and categories:
+            template_row[column] = next(iter(categories))
+    template = pd.DataFrame([template_row], columns=required_csv_columns).to_csv(index=False).encode("utf-8")
     st.download_button(tr("Download CSV template"), template, file_name="model_input_template.csv", mime="text/csv")
-    uploaded = st.file_uploader(tr("Choose a CSV"), type=["csv"])
+    uploaded = st.file_uploader(tr("Choose a CSV"), type=["csv"], disabled=not selected_csv_specs)
     if uploaded is not None:
         try:
             batch = pd.read_csv(uploaded)
             batch.columns = [canonical_feature(column) for column in batch.columns]
+            duplicate_columns = batch.columns[batch.columns.duplicated()].unique().tolist()
+            if duplicate_columns:
+                raise ValueError("Duplicate columns after normalization: " + ", ".join(duplicate_columns))
             st.dataframe(batch.head(8), use_container_width=True)
-            missing = [column for column in schema if column not in batch.columns]
+            missing = [column for column in required_csv_columns if column not in batch.columns]
             if missing:
                 st.error(tr("CSV is missing required columns: ") + ", ".join(missing))
-            elif selection == compare_label and not schemas_match:
-                st.warning(tr("The models expect different feature sets. Select one model at a time to score this CSV."))
-            elif st.button(tr("Score CSV"), type="primary"):
-                prepared = prepare_csv_features(batch, schema)
-                if prepared.isna().any().any():
-                    st.error(tr("Required feature columns must contain numeric values without blanks."))
-                else:
-                    batch_counts = {}
-                    evaluation_rows = []
-                    confusion_matrices = {}
-                    actual_labels = extract_actual_labels(batch)
-                    labeled_rows = actual_labels.notna() if actual_labels is not None else None
-                    for name, estimator in chosen_models.items():
-                        try:
-                            scored = score_model(estimator, prepared)
-                            batch_counts[name] = scored["Prediction"].value_counts()
-                            if actual_labels is not None and labeled_rows.any():
-                                y_true = actual_labels.loc[labeled_rows].astype("int64").to_numpy()
-                                y_pred = pd.to_numeric(scored.loc[labeled_rows, "Prediction"], errors="coerce").astype("int64").to_numpy()
-                                evaluation_rows.append({
-                                    "Model": name,
-                                    "Accuracy": accuracy_score(y_true, y_pred),
-                                    "Precision (class 1)": precision_score(y_true, y_pred, pos_label=1, zero_division=0),
-                                    "Recall (class 1)": recall_score(y_true, y_pred, pos_label=1, zero_division=0),
-                                    "F1 (class 1)": f1_score(y_true, y_pred, pos_label=1, zero_division=0),
-                                })
-                                confusion_matrices[name] = confusion_matrix(y_true, y_pred, labels=[0, 1])
-                            scored.insert(0, "Model", name)
-                            scored_display = scored.copy()
-                            local_columns = {
-                                "Model": tr("Model"),
-                                "Prediction": tr("Prediction"),
-                                **{
-                                    column: column.replace("Class ", "Lớp ").replace(" probability", " · xác suất")
-                                    if language != "English" else column
-                                    for column in scored.columns if column.endswith("probability")
-                                },
-                            }
-                            scored_display.rename(columns=local_columns, inplace=True)
-                            st.markdown(f"#### {tr('Prediction results')} · {name}")
-                            st.dataframe(scored_display, use_container_width=True)
-                            st.download_button(
-                                f"{tr('Download predictions')} · {name}",
-                                scored.to_csv(index=False).encode("utf-8"),
-                                file_name=f"{name.lower().replace(' ', '_')}_predictions.csv",
-                                mime="text/csv",
-                                key=f"download_{name}",
-                            )
-                        except Exception as exc:
-                            st.error(f"{name}: {exc}")
-                    if batch_counts:
-                        class_labels = sorted(
-                            {label for counts in batch_counts.values() for label in counts.index},
-                            key=lambda label: str(label),
+            elif st.button(tr("Score CSV"), type="primary", disabled=not selected_csv_specs):
+                batch_counts: dict[str, pd.Series] = {}
+                evaluation_rows = []
+                combined_results = []
+                actual_labels = extract_actual_labels(batch)
+                labeled_rows = actual_labels.notna() if actual_labels is not None else None
+                y_true = actual_labels.loc[labeled_rows].astype("int64").to_numpy() if labeled_rows is not None and labeled_rows.any() else None
+
+                for name, spec in selected_csv_specs.items():
+                    try:
+                        scored = spec["score_csv"](batch)
+                        scored["Prediction"] = pd.to_numeric(scored["Prediction"], errors="raise").astype("int64")
+                        batch_counts[name] = scored["Prediction"].value_counts()
+                        result_with_input = pd.concat(
+                            [batch.reset_index(drop=True), scored.reset_index(drop=True)], axis=1
                         )
-                        chart_rows = []
-                        for model_name, counts in batch_counts.items():
-                            row = {tr("Model"): model_name}
-                            row.update({f"{tr('Class')} {label}": int(counts.get(label, 0)) for label in class_labels})
-                            chart_rows.append(row)
-                        class_chart = pd.DataFrame(chart_rows).set_index(tr("Model"))
-                        st.subheader(tr("Prediction overview"))
-                        st.caption(tr("Counts are based on the rows in the uploaded CSV."))
-                        st.metric(tr("Rows processed"), f"{len(prepared):,}")
-                        st.bar_chart(class_chart, use_container_width=True)
-                    st.subheader(tr("Model self-evaluation"))
-                    if actual_labels is None:
-                        st.info(tr("Evaluation requires an actual target column. Add `Churn Value` (0/1) or `Churn Label` (Yes/No) to the CSV."))
-                    elif not labeled_rows.any():
-                        st.info(tr("No usable actual labels were found in the target column."))
-                    elif evaluation_rows:
-                        st.caption(tr("Accuracy is the overall correct share. Precision, recall, and F1 are calculated for class 1 (churn)."))
-                        evaluation = pd.DataFrame(evaluation_rows).set_index("Model")
-                        evaluation_display = evaluation.rename(columns={
-                            "Accuracy": tr("Accuracy"),
-                            "Precision (class 1)": tr("Precision (class 1)"),
-                            "Recall (class 1)": tr("Recall (class 1)"),
-                            "F1 (class 1)": tr("F1 (class 1)"),
-                        })
-                        st.dataframe(evaluation_display.style.format("{:.1%}"), use_container_width=True)
-                        st.bar_chart(evaluation, use_container_width=True)
-                        for name, matrix in confusion_matrices.items():
-                            st.markdown(f"**{name} · {tr('Confusion matrix')}**")
-                            matrix_frame = pd.DataFrame(
-                                matrix,
-                                index=[f"{tr('Actual class')} 0", f"{tr('Actual class')} 1"],
-                                columns=[f"{tr('Predicted class')} 0", f"{tr('Predicted class')} 1"],
+                        result_with_input.insert(0, "Model", name)
+                        export_result = result_with_input.rename(columns={
+                            "Churn probability": "Churn probability (%)",
+                            "Not churn probability": "Not churn probability (%)",
+                            "Decision threshold": "Decision threshold (%)",
+                        }).copy()
+                        for percentage_column in (
+                            "Churn probability (%)",
+                            "Not churn probability (%)",
+                            "Decision threshold (%)",
+                        ):
+                            if percentage_column in export_result:
+                                export_result[percentage_column] = export_result[percentage_column] * 100
+                        combined_results.append(export_result)
+
+                        display = result_with_input.copy()
+                        if language != "English":
+                            display.rename(columns={
+                                "Model": "Mô hình",
+                                "Prediction": "Mã dự đoán",
+                                "Decision": "Kết luận",
+                                "Churn probability": "Xác suất churn",
+                                "Not churn probability": "Xác suất không churn",
+                                "Decision threshold": "Ngưỡng phân loại",
+                            }, inplace=True)
+                        st.markdown(f"#### {tr('Prediction results')} · {name}")
+                        preview = display.head(200).copy()
+                        percentage_columns = {
+                            "Churn probability", "Not churn probability", "Decision threshold",
+                            "Xác suất churn", "Xác suất không churn", "Ngưỡng phân loại",
+                        }
+                        for column in percentage_columns.intersection(preview.columns):
+                            preview[column] = pd.to_numeric(preview[column], errors="coerce").map(
+                                lambda value: f"{value:.1%}" if pd.notna(value) else ""
                             )
-                            st.dataframe(matrix_frame, use_container_width=True)
-                        st.caption(tr("Scores on the training CSV can be overly optimistic; use a held-out test set for an unbiased evaluation."))
+                        if len(display) > len(preview):
+                            st.caption(
+                                f"Hiển thị 200 dòng đầu; file tải xuống có đủ {len(display):,} dòng." if language != "English"
+                                else f"Showing the first 200 rows; downloads contain all {len(display):,} rows."
+                            )
+                        st.dataframe(preview, hide_index=True, use_container_width=True)
+                        st.download_button(
+                            f"{tr('Download predictions')} · {name}",
+                            export_result.to_csv(index=False).encode("utf-8-sig"),
+                            file_name=f"{name.lower().replace(' ', '_')}_predictions.csv",
+                            mime="text/csv",
+                            key=f"download_{name}",
+                        )
+
+                        if y_true is not None:
+                            y_pred = scored.loc[labeled_rows, "Prediction"].astype("int64").to_numpy()
+                            evaluation_rows.append({
+                                "Model": name,
+                                "Accuracy": accuracy_score(y_true, y_pred),
+                                "Precision (class 1)": precision_score(y_true, y_pred, pos_label=1, zero_division=0),
+                                "Recall (class 1)": recall_score(y_true, y_pred, pos_label=1, zero_division=0),
+                                "F1 (class 1)": f1_score(y_true, y_pred, pos_label=1, zero_division=0),
+                            })
+                    except Exception as exc:
+                        st.error(f"{name}: {exc}")
+
+                if combined_results:
+                    combined = pd.concat(combined_results, ignore_index=True)
+                    st.download_button(
+                        "Tải toàn bộ kết quả" if language != "English" else "Download all model results",
+                        combined.to_csv(index=False).encode("utf-8-sig"),
+                        file_name="all_model_predictions.csv",
+                        mime="text/csv",
+                        key="download_all_model_predictions",
+                    )
+                    chart_rows = []
+                    for model_name, counts in batch_counts.items():
+                        chart_rows.append({
+                            tr("Model"): model_name,
+                            f"{tr('Class')} 0 · Not churn": int(counts.get(0, 0)),
+                            f"{tr('Class')} 1 · Churn": int(counts.get(1, 0)),
+                        })
+                    st.subheader(tr("Prediction overview"))
+                    st.metric(tr("Rows processed"), f"{len(batch):,}")
+                    st.bar_chart(pd.DataFrame(chart_rows).set_index(tr("Model")), use_container_width=True)
+
+                st.subheader(tr("Model self-evaluation"))
+                if actual_labels is None:
+                    st.info(tr("Evaluation requires an actual target column. Add `Churn Value` (0/1) or `Churn Label` (Yes/No) to the CSV."))
+                elif labeled_rows is None or not labeled_rows.any():
+                    st.info(tr("No usable actual labels were found in the target column."))
+                elif evaluation_rows:
+                    st.caption(tr("Accuracy is the overall correct share. Precision, recall, and F1 are calculated for class 1 (churn)."))
+                    evaluation = pd.DataFrame(evaluation_rows).set_index("Model")
+                    evaluation_display = evaluation.rename(columns={
+                        "Accuracy": tr("Accuracy"),
+                        "Precision (class 1)": tr("Precision (class 1)"),
+                        "Recall (class 1)": tr("Recall (class 1)"),
+                        "F1 (class 1)": tr("F1 (class 1)"),
+                    })
+                    st.dataframe(evaluation_display.style.format("{:.1%}"), use_container_width=True)
+                    st.bar_chart(evaluation, use_container_width=True)
         except Exception as exc:
             st.error(f"{tr('Could not read CSV:')} {exc}")
 

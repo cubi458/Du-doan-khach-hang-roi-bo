@@ -1,0 +1,213 @@
+{
+  "model_info": {
+    "target_column": "Churn Value",
+    "positive_label": 1,
+    "negative_label": 0,
+    "logreg_params": {
+      "C": 1.0,
+      "class_weight": null,
+      "dual": false,
+      "fit_intercept": true,
+      "intercept_scaling": 1,
+      "l1_ratio": null,
+      "max_iter": 1000,
+      "multi_class": "deprecated",
+      "n_jobs": null,
+      "penalty": "l2",
+      "random_state": 42,
+      "solver": "lbfgs",
+      "tol": 0.0001,
+      "verbose": 0,
+      "warm_start": false
+    },
+    "svm_params": {
+      "C": 1.0,
+      "break_ties": false,
+      "cache_size": 200,
+      "class_weight": "balanced",
+      "coef0": 0.0,
+      "decision_function_shape": "ovr",
+      "degree": 3,
+      "gamma": "scale",
+      "kernel": "rbf",
+      "max_iter": -1,
+      "probability": true,
+      "random_state": 42,
+      "shrinking": true,
+      "tol": 0.001,
+      "verbose": false
+    },
+    "library_versions": {
+      "scikit_learn": "1.6.1",
+      "imbalanced_learn": "0.14.2",
+      "joblib": "1.6.0"
+    }
+  },
+  "raw_input_features": [
+    "Latitude",
+    "Longitude",
+    "Gender",
+    "Senior Citizen",
+    "Partner",
+    "Dependents",
+    "Tenure Months",
+    "Phone Service",
+    "Multiple Lines",
+    "Internet Service",
+    "Online Security",
+    "Online Backup",
+    "Device Protection",
+    "Tech Support",
+    "Streaming TV",
+    "Streaming Movies",
+    "Contract",
+    "Paperless Billing",
+    "Payment Method",
+    "Monthly Charges",
+    "Total Charges",
+    "CLTV"
+  ],
+  "numerical_ranges": {
+    "Latitude": {
+      "min": 32.555828,
+      "max": 41.962127,
+      "median": 36.319181
+    },
+    "Longitude": {
+      "min": -124.301372,
+      "max": -114.192901,
+      "median": -119.69056
+    },
+    "Tenure Months": {
+      "min": 0.0,
+      "max": 72.0,
+      "median": 29.0
+    },
+    "Monthly Charges": {
+      "min": 18.4,
+      "max": 118.75,
+      "median": 70.5
+    },
+    "Total Charges": {
+      "min": 0.0,
+      "max": 8684.8,
+      "median": 1394.925
+    },
+    "CLTV": {
+      "min": 2003.0,
+      "max": 6500.0,
+      "median": 4528.0
+    }
+  },
+  "categorical_options": {
+    "Gender": [
+      "Female",
+      "Male"
+    ],
+    "Senior Citizen": [
+      "No",
+      "Yes"
+    ],
+    "Partner": [
+      "No",
+      "Yes"
+    ],
+    "Dependents": [
+      "No",
+      "Yes"
+    ],
+    "Phone Service": [
+      "No",
+      "Yes"
+    ],
+    "Multiple Lines": [
+      "No",
+      "No phone service",
+      "Yes"
+    ],
+    "Internet Service": [
+      "DSL",
+      "Fiber optic",
+      "No"
+    ],
+    "Online Security": [
+      "No",
+      "No internet service",
+      "Yes"
+    ],
+    "Online Backup": [
+      "No",
+      "No internet service",
+      "Yes"
+    ],
+    "Device Protection": [
+      "No",
+      "No internet service",
+      "Yes"
+    ],
+    "Tech Support": [
+      "No",
+      "No internet service",
+      "Yes"
+    ],
+    "Streaming TV": [
+      "No",
+      "No internet service",
+      "Yes"
+    ],
+    "Streaming Movies": [
+      "No",
+      "No internet service",
+      "Yes"
+    ],
+    "Contract": [
+      "Month-to-month",
+      "One year",
+      "Two year"
+    ],
+    "Paperless Billing": [
+      "No",
+      "Yes"
+    ],
+    "Payment Method": [
+      "Bank transfer (automatic)",
+      "Credit card (automatic)",
+      "Electronic check",
+      "Mailed check"
+    ]
+  },
+  "test_metrics": [
+    {
+      "Model": "LogReg + class_weight",
+      "Accuracy": 0.7452093683463449,
+      "Precision (Churn)": 0.5131348511383538,
+      "Recall (Churn)": 0.7834224598930482,
+      "F1-Score (Churn)": 0.6201058201058202,
+      "ROC-AUC": 0.8483143455010462
+    },
+    {
+      "Model": "LogReg + SMOTE",
+      "Accuracy": 0.7508871540099361,
+      "Precision (Churn)": 0.5202821869488536,
+      "Recall (Churn)": 0.7887700534759359,
+      "F1-Score (Churn)": 0.6269925611052072,
+      "ROC-AUC": 0.8453124596347102
+    },
+    {
+      "Model": "SVM (RBF) + class_weight",
+      "Accuracy": 0.7530163236337828,
+      "Precision (Churn)": 0.5231316725978647,
+      "Recall (Churn)": 0.786096256684492,
+      "F1-Score (Churn)": 0.6282051282051282,
+      "ROC-AUC": 0.8434730941124802
+    },
+    {
+      "Model": "SVM (RBF) + SMOTE",
+      "Accuracy": 0.7508871540099361,
+      "Precision (Churn)": 0.5209471766848816,
+      "Recall (Churn)": 0.7647058823529411,
+      "F1-Score (Churn)": 0.6197183098591549,
+      "ROC-AUC": 0.8354219948849104
+    }
+  ]
+}

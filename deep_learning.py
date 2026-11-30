@@ -125,15 +125,67 @@ def load_neural_bundle() -> dict[str, Any]:
     }
 
 
-def predict_churn(bundle: dict[str, Any], model_name: str, record: dict[str, Any]) -> tuple[float, int, float]:
-    """Return churn probability, thresholded class (1=churn), and threshold."""
+def prepare_neural_csv_features(bundle: dict[str, Any], frame: pd.DataFrame) -> pd.DataFrame:
+    """Normalize raw or ordinal-encoded CSV values into the preprocessor's raw schema."""
+    source_columns = {"_".join(str(column).strip().split()).casefold(): column for column in frame.columns}
+    required = CAT_COLUMNS + NUM_COLUMNS
+    missing = [column for column in required if "_".join(column.split()).casefold() not in source_columns]
+    if missing:
+        raise ValueError("CSV is missing required columns: " + ", ".join(missing))
+
+    prepared = frame.loc[:, [source_columns["_".join(column.split()).casefold()] for column in required]].copy()
+    prepared.columns = required
+    for column, choices in zip(CAT_COLUMNS, bundle["categories"]):
+        allowed = {str(value).strip().casefold(): str(value) for value in choices}
+        converted = []
+        for value in prepared[column]:
+            if pd.isna(value) or str(value).strip() == "":
+                converted.append(np.nan)
+                continue
+            label = str(value).strip()
+            matched = allowed.get(label.casefold())
+            if matched is not None:
+                converted.append(matched)
+                continue
+            numeric_code = pd.to_numeric(pd.Series([label]), errors="coerce").iloc[0]
+            if pd.notna(numeric_code) and float(numeric_code).is_integer():
+                code = int(numeric_code)
+                if 0 <= code < len(choices):
+                    converted.append(choices[code])
+                    continue
+            raise ValueError(f"Unknown category in '{column}': {label}")
+        prepared[column] = converted
+
+    for column in NUM_COLUMNS:
+        prepared[column] = pd.to_numeric(prepared[column].replace(r"^\s*$", np.nan, regex=True), errors="coerce")
+    zero_tenure = pd.to_numeric(prepared["Tenure Months"], errors="coerce").eq(0)
+    prepared["Total Charges"] = prepared["Total Charges"].mask(prepared["Total Charges"].isna() & zero_tenure, 0.0)
+    return prepared
+
+
+def predict_churn_batch(bundle: dict[str, Any], model_name: str, frame: pd.DataFrame) -> pd.DataFrame:
+    """Score a batch and return both class labels and churn/not-churn probabilities."""
     torch = bundle["torch"]
     model, threshold = bundle["models"][model_name]
-    raw = pd.DataFrame([record], columns=CAT_COLUMNS + NUM_COLUMNS)
+    raw = prepare_neural_csv_features(bundle, frame)
     transformed = np.asarray(bundle["preprocessor"].transform(raw), dtype=np.float32)
     categorical = torch.as_tensor(transformed[:, : len(CAT_COLUMNS)], dtype=torch.long)
     continuous = torch.as_tensor(transformed[:, len(CAT_COLUMNS) :], dtype=torch.float32)
     with torch.inference_mode():
         logits = model(categorical, continuous)
-        probability = float(torch.sigmoid(logits.reshape(-1)[0]).item())
-    return probability, int(probability >= threshold), threshold
+        churn_probability = torch.sigmoid(logits.reshape(-1)).cpu().numpy()
+    predictions = (churn_probability >= threshold).astype("int64")
+    return pd.DataFrame({
+        "Prediction": predictions,
+        "Decision": np.where(predictions == 1, "Churn", "Not churn"),
+        "Churn probability": churn_probability,
+        "Not churn probability": 1.0 - churn_probability,
+        "Decision threshold": threshold,
+    }, index=frame.index)
+
+
+def predict_churn(bundle: dict[str, Any], model_name: str, record: dict[str, Any]) -> tuple[float, int, float]:
+    """Return churn probability, thresholded class (1=churn), and threshold."""
+    scored = predict_churn_batch(bundle, model_name, pd.DataFrame([record]))
+    row = scored.iloc[0]
+    return float(row["Churn probability"]), int(row["Prediction"]), float(row["Decision threshold"])

@@ -17,11 +17,11 @@ python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The deep learning form accepts customer and service details as readable category choices and numeric charges/tenure. It uses the shared fitted preprocessor stored in `TabTrans_LSTM/shared_preprocessor.joblib`. Classic models support entering model-ready numeric values or uploading a CSV for batch predictions. The CSV uploader accepts the original IBM Telco dataset and converts text categories to the integer codes used by those models.
+The single-record deep learning form accepts customer and service details as readable category choices and numeric charges/tenure; it is hidden in CSV mode. The shared CSV workflow selects every loaded model by default, including the classic models, TabTransformer, and BiLSTM, with an option to choose a subset. Upload the original IBM Telco CSV with text categories or a model-ready CSV with ordinal category codes. The app applies each model's preprocessing, then returns a Churn / Not churn label and churn percentage; the combined predictions can be downloaded as one CSV. Large result tables show a preview while downloads keep every row.
 
 ## Input encoding
 
-The classic model files do not contain a separate preprocessing pipeline. The neural model folder includes its fitted preprocessing pipeline and saved classification thresholds. The app maps class 1 to Churn and class 0 to Not churn, matching the model training labels.
+The classic model files do not contain a separate preprocessing pipeline, so the app rebuilds their category codes from the training CSV. The neural model folder includes its fitted preprocessing pipeline and saved decision thresholds. For future models, register the model with its required columns and a CSV batch-scoring callback in `build_model_registry` in `app.py`; the uploader, combined results, and download workflow are shared.
 
 ## Publish the web demo
 
