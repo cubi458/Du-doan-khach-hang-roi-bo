@@ -2,6 +2,7 @@ streamlit
 pandas
 joblib
 scikit-learn==1.6.1
+imbalanced-learn==0.14.2
 xgboost==3.4.1
 lightgbm
 torch>=2.0

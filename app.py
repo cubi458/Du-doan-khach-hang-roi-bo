@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,12 @@ MODEL_FILES = {
 }
 XGBOOST_JSON = ROOT / "xgb_model.json"
 TRAIN_DATA_PATH = ROOT / "IBM_Telco_customer_churn_IBM_dataset.csv"
+LOGREG_SVM_ROOT = ROOT / "Logreg_n_SVM"
+LOGREG_SVM_FILES = {
+    "Logistic Regression (SMOTE)": LOGREG_SVM_ROOT / "logreg_churn_pipeline.joblib",
+    "SVM (RBF) + class_weight": LOGREG_SVM_ROOT / "svm_churn_pipeline.joblib",
+}
+LOGREG_SVM_METADATA = LOGREG_SVM_ROOT / "model_metadata.json"
 NUMERIC_FEATURES = {"tenure_months", "monthly_charges", "total_charges"}
 
 # Used only if a model does not expose its training column names.
@@ -164,6 +171,29 @@ def load_models() -> tuple[dict[str, Any], dict[str, str]]:
         except Exception as exc:  # show dependency/version issues in the app
             errors[name] = f"Could not load {path.name}: {exc}"
     return models, errors
+
+
+@st.cache_resource(show_spinner="Loading Logistic Regression and SVM…")
+def load_logreg_svm_bundle() -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
+    models: dict[str, Any] = {}
+    errors: dict[str, str] = {}
+    if not LOGREG_SVM_METADATA.exists():
+        return models, {}, {"LogReg/SVM": f"Missing file: {LOGREG_SVM_METADATA.name}"}
+    try:
+        with LOGREG_SVM_METADATA.open(encoding="utf-8") as file:
+            metadata = json.load(file)
+    except Exception as exc:
+        return models, {}, {"LogReg/SVM metadata": str(exc)}
+
+    for name, path in LOGREG_SVM_FILES.items():
+        if not path.exists():
+            errors[name] = f"Missing file: {path.name}"
+            continue
+        try:
+            models[name] = joblib.load(path)
+        except Exception as exc:
+            errors[name] = f"Could not load {path.name}: {exc}"
+    return models, metadata, errors
 
 
 def model_columns(model: Any) -> list[str]:
@@ -319,7 +349,106 @@ def score_classic_csv(model: Any, frame: pd.DataFrame) -> pd.DataFrame:
     }, index=frame.index)
 
 
-def build_model_registry(models: dict[str, Any], neural_bundle: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+def prepare_logreg_svm_features(bundle: dict[str, Any], frame: pd.DataFrame) -> pd.DataFrame:
+    """Prepare raw or ordinal-coded customer rows for the saved sklearn pipelines."""
+    metadata = bundle["metadata"]
+    raw_features = metadata["raw_input_features"]
+    source_columns = {canonical_feature(column): column for column in frame.columns}
+    missing = [column for column in raw_features if canonical_feature(column) not in source_columns]
+    if missing:
+        raise ValueError("CSV is missing required columns: " + ", ".join(missing))
+
+    prepared = frame.loc[:, [source_columns[canonical_feature(column)] for column in raw_features]].copy()
+    prepared.columns = raw_features
+    categorical_options = metadata["categorical_options"]
+    for column, choices in categorical_options.items():
+        allowed = {str(value).strip().casefold(): str(value) for value in choices}
+        converted = []
+        for value in prepared[column]:
+            if pd.isna(value) or str(value).strip() == "":
+                converted.append(np.nan)
+                continue
+            label = str(value).strip()
+            matched = allowed.get(label.casefold())
+            if matched is not None:
+                converted.append(matched)
+                continue
+            numeric_code = pd.to_numeric(pd.Series([label]), errors="coerce").iloc[0]
+            if pd.notna(numeric_code) and float(numeric_code).is_integer():
+                code = int(numeric_code)
+                if 0 <= code < len(choices):
+                    converted.append(choices[code])
+                    continue
+            raise ValueError(f"Unknown category in '{column}': {label}")
+        prepared[column] = converted
+
+    numeric_columns = [column for column in raw_features if column not in categorical_options]
+    for column in numeric_columns:
+        prepared[column] = pd.to_numeric(prepared[column].replace(r"^\s*$", np.nan, regex=True), errors="coerce")
+        if column == "Total Charges":
+            zero_tenure = pd.to_numeric(prepared["Tenure Months"], errors="coerce").eq(0)
+            prepared[column] = prepared[column].mask(prepared[column].isna() & zero_tenure, 0.0)
+        median = metadata.get("numerical_ranges", {}).get(column, {}).get("median")
+        if median is not None:
+            prepared[column] = prepared[column].fillna(float(median))
+
+    tenure = prepared["Tenure Months"].astype(float)
+    monthly = prepared["Monthly Charges"].astype(float)
+    total = prepared["Total Charges"].astype(float)
+    avg_spend = total.div(tenure.where(tenure.ne(0))).fillna(monthly)
+    charge_ratio = monthly.div(avg_spend.where(avg_spend.ne(0))).fillna(1.0)
+    service_columns = [
+        "Phone Service", "Multiple Lines", "Internet Service", "Online Security",
+        "Online Backup", "Device Protection", "Tech Support", "Streaming TV", "Streaming Movies",
+    ]
+    total_services = pd.DataFrame({
+        column: prepared[column].astype("string").str.strip().str.casefold().eq("yes").astype("int64")
+        for column in service_columns
+    }).sum(axis=1)
+
+    # Keep supplied engineered values when a model-ready CSV already has them.
+    original_columns = {canonical_feature(column): column for column in frame.columns}
+    engineered = {
+        "Avg_Monthly_Spend": avg_spend,
+        "Charge_Ratio": charge_ratio,
+        "Total_Services": total_services,
+    }
+    for column, values in engineered.items():
+        source = original_columns.get(canonical_feature(column))
+        if source is not None:
+            supplied = pd.to_numeric(frame[source], errors="coerce")
+            values = supplied.fillna(values)
+        prepared[column] = values
+
+    return prepared
+
+
+def score_logreg_svm_csv(bundle: dict[str, Any], model_name: str, frame: pd.DataFrame) -> pd.DataFrame:
+    model = bundle["models"][model_name]
+    prepared = prepare_logreg_svm_features(bundle, frame)
+    classes = list(getattr(model, "classes_", []))
+    if not hasattr(model, "predict_proba"):
+        raise ValueError(f"{model_name} does not provide probabilities.")
+    probabilities = model.predict_proba(prepared)
+    churn_index = next((index for index, label in enumerate(classes) if is_churn_class(label)), None)
+    if churn_index is None:
+        raise ValueError(f"Could not find the churn class for {model_name}.")
+    churn_probability = probabilities[:, churn_index]
+    predictions = pd.to_numeric(model.predict(prepared), errors="raise").astype("int64")
+    return pd.DataFrame({
+        "Prediction": predictions,
+        "Decision": np.where(predictions == 1, "Churn", "Not churn"),
+        "Churn probability": churn_probability,
+        "Not churn probability": 1.0 - churn_probability,
+        "Decision threshold": np.nan,
+    }, index=frame.index)
+
+
+def build_model_registry(
+    models: dict[str, Any],
+    neural_bundle: dict[str, Any] | None,
+    logreg_svm_bundle: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Register each model with its required CSV columns and one batch-scoring callback."""
     registry: dict[str, dict[str, Any]] = {}
     for name, estimator in models.items():
@@ -332,6 +461,17 @@ def build_model_registry(models: dict[str, Any], neural_bundle: dict[str, Any] |
             registry[name] = {
                 "columns": [canonical_feature(column) for column in CAT_COLUMNS + NUM_COLUMNS],
                 "score_csv": lambda frame, model_name=name: predict_churn_batch(neural_bundle, model_name, frame),
+            }
+    if logreg_svm_bundle is not None:
+        for name in logreg_svm_bundle["models"]:
+            registry[name] = {
+                "columns": [
+                    canonical_feature(column)
+                    for column in logreg_svm_bundle["metadata"]["raw_input_features"]
+                ],
+                "score_csv": lambda frame, model_name=name: score_logreg_svm_csv(
+                    logreg_svm_bundle, model_name, frame
+                ),
             }
     return registry
 
@@ -413,6 +553,88 @@ def render_neural_single_predictor(neural_bundle: dict[str, Any] | None, neural_
             st.error(("Không thể dự đoán: " if language != "English" else "Prediction failed: ") + str(exc))
 
 
+def render_logreg_svm_single_predictor(bundle: dict[str, Any] | None, load_errors: dict[str, str]) -> None:
+    """Render raw-category single-record inputs for Logistic Regression and SVM."""
+    st.markdown("### Dự đoán bằng Logistic Regression & SVM" if language != "English" else "### Predict with Logistic Regression & SVM")
+    st.caption(
+        "Nhập thuộc tính khách hàng; các đặc trưng suy diễn sẽ được tạo tự động." if language != "English"
+        else "Enter customer attributes; engineered features are created automatically."
+    )
+    if bundle is None or not bundle["models"]:
+        st.warning(
+            ("Không tải được mô hình Logistic Regression/SVM: " if language != "English" else "Could not load Logistic Regression/SVM: ")
+            + "; ".join(f"{name}: {error}" for name, error in load_errors.items())
+        )
+        return
+
+    name = st.selectbox(
+        "Chọn mô hình" if language != "English" else "Choose a model",
+        list(bundle["models"]),
+        key="logreg_svm_single_model",
+    )
+    metric_model_name = {
+        "Logistic Regression (SMOTE)": "LogReg + SMOTE",
+        "SVM (RBF) + class_weight": "SVM (RBF) + class_weight",
+    }[name]
+    metrics = next((row for row in bundle["metadata"]["test_metrics"] if row["Model"] == metric_model_name), None)
+    if metrics:
+        metric_cols = st.columns(4)
+        for col, key, label_en, label_vi in zip(
+            metric_cols,
+            ["ROC-AUC", "Accuracy", "Precision (Churn)", "Recall (Churn)"],
+            ["ROC-AUC", "Accuracy", "Precision churn", "Recall churn"],
+            ["ROC-AUC", "Độ chính xác", "Precision churn", "Recall churn"],
+        ):
+            col.metric(label_en if language == "English" else label_vi, f"{metrics[key]:.1%}")
+
+    metadata = bundle["metadata"]
+    with st.form("logreg_svm_single_input"):
+        raw_record: dict[str, Any] = {}
+        input_columns = st.columns(4)
+        category_options = metadata["categorical_options"]
+        numerical_ranges = metadata["numerical_ranges"]
+        for index, feature in enumerate(metadata["raw_input_features"]):
+            label = feature if language == "English" else FEATURE_LABELS_VI.get(canonical_feature(feature), feature)
+            with input_columns[index % len(input_columns)]:
+                if feature in category_options:
+                    raw_record[feature] = st.selectbox(
+                        label,
+                        category_options[feature],
+                        key=f"logreg_svm_cat_{canonical_feature(feature)}",
+                    )
+                else:
+                    ranges = numerical_ranges[feature]
+                    step = 1.0 if feature == "Tenure Months" else 0.01 if feature in {"Latitude", "Longitude"} else 1.0
+                    raw_record[feature] = st.number_input(
+                        label,
+                        min_value=float(ranges["min"]),
+                        max_value=float(ranges["max"]),
+                        value=float(ranges["median"]),
+                        step=step,
+                        key=f"logreg_svm_num_{canonical_feature(feature)}",
+                    )
+        submitted = st.form_submit_button(
+            "Dự đoán churn" if language != "English" else "Predict churn",
+            type="primary",
+            use_container_width=True,
+        )
+
+    if submitted:
+        try:
+            scored = score_logreg_svm_csv(bundle, name, pd.DataFrame([raw_record])).iloc[0]
+            result_cols = st.columns([1, 2])
+            result_cols[0].metric(
+                "Khả năng rời đi" if language != "English" else "Churn probability",
+                f"{scored['Churn probability']:.1%}",
+            )
+            if scored["Prediction"] == 1:
+                result_cols[1].error("Có khả năng rời mạng (Churn)" if language != "English" else "Predicted: Churn")
+            else:
+                result_cols[1].success("Có khả năng tiếp tục sử dụng (Not churn)" if language != "English" else "Predicted: Not churn")
+        except Exception as exc:
+            st.error(("Không thể dự đoán: " if language != "English" else "Prediction failed: ") + str(exc))
+
+
 def extract_actual_labels(frame: pd.DataFrame) -> pd.Series | None:
     """Read the ground-truth churn target when the uploaded CSV includes it."""
     if "churn_value" in frame.columns:
@@ -424,6 +646,17 @@ def extract_actual_labels(frame: pd.DataFrame) -> pd.Series | None:
 
 
 models, load_errors = load_models()
+logreg_svm_models, logreg_svm_metadata, logreg_svm_errors = load_logreg_svm_bundle()
+logreg_svm_bundle = (
+    {
+        "models": logreg_svm_models,
+        "metadata": logreg_svm_metadata,
+        "metrics": {row["Model"]: row for row in logreg_svm_metadata.get("test_metrics", [])},
+    }
+    if logreg_svm_metadata and logreg_svm_models
+    else None
+)
+load_errors.update({f"{name}": error for name, error in logreg_svm_errors.items()})
 
 
 @st.cache_resource(show_spinner="Loading Transformer and LSTM…")
@@ -441,7 +674,7 @@ except ModuleNotFoundError as exc:
 except Exception as exc:
     neural_error = str(exc)
 
-model_registry = build_model_registry(models, neural_bundle)
+model_registry = build_model_registry(models, neural_bundle, logreg_svm_bundle)
 
 st.markdown(
     f"""
@@ -481,6 +714,7 @@ with st.sidebar:
 
 if mode == tr("Single record"):
     render_neural_single_predictor(neural_bundle, neural_error)
+    render_logreg_svm_single_predictor(logreg_svm_bundle, logreg_svm_errors)
 
 if not model_registry:
     st.error(tr("No model could be loaded. Install the packages in `requirements.txt` and keep the three `.joblib` files beside `app.py`."))
@@ -600,6 +834,11 @@ else:
         canonical = canonical_feature(column)
         if canonical in template_row and categories:
             template_row[canonical] = categories[0]
+    if logreg_svm_bundle is not None:
+        for column, ranges in logreg_svm_bundle["metadata"].get("numerical_ranges", {}).items():
+            canonical = canonical_feature(column)
+            if canonical in template_row:
+                template_row[canonical] = ranges["median"]
     for column, categories in training_category_maps().items():
         if column in template_row and template_row[column] == 0 and categories:
             template_row[column] = next(iter(categories))
