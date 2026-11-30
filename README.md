@@ -1,6 +1,8 @@
 # Telecom Churn Model Demo
 
-A Streamlit demo for the three trained classifiers in this project:
+A Streamlit demo for the trained churn models in this project. The single customer form supports the TabTransformer and bidirectional LSTM models in `TabTrans_LSTM/`, and displays the churn probability plus a Churn / Not churn decision using each model's saved threshold.
+
+It also includes the three classic classifiers:
 
 - `xgb_model.joblib` — XGBoost
 - `rf_model.joblib` — Random Forest
@@ -15,11 +17,17 @@ python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The app supports entering one record or uploading a CSV for batch predictions. Choose one model or compare all available models. The CSV uploader accepts the original IBM Telco dataset: it selects the 20 features expected by the models, ignores extra columns such as churn labels, and converts text categories to the integer codes used by the models. Category codes are built in sorted order from the original training CSV in this project.
+The deep learning form accepts customer and service details as readable category choices and numeric charges/tenure. It uses the shared fitted preprocessor stored in `TabTrans_LSTM/shared_preprocessor.joblib`. Classic models support entering model-ready numeric values or uploading a CSV for batch predictions. The CSV uploader accepts the original IBM Telco dataset and converts text categories to the integer codes used by those models.
 
 ## Input encoding
 
-The model files do not contain a separate preprocessing pipeline. The app uses the included training CSV to reproduce sorted category codes for raw CSV uploads. For the single-record form, enter model-ready numeric values. Prediction results show the classifier's stored class labels; check the original training labels before interpreting a class as “churn” or “no churn.”
+The classic model files do not contain a separate preprocessing pipeline. The neural model folder includes its fitted preprocessing pipeline and saved classification thresholds. The app maps class 1 to Churn and class 0 to Not churn, matching the model training labels.
+
+## Publish the web demo
+
+Deploy this repository as a Streamlit app with `app.py` as the entry point. Include the `TabTrans_LSTM/` folder and all model artifacts in the deployed project. Streamlit Cloud (or another Streamlit host) installs dependencies from `requirements.txt`.
+
+After changing `requirements.txt`, push the updated file to the deployed branch and reboot/redeploy the app so the host rebuilds its Python environment. For local setup, run `python -m pip install -r requirements.txt` before starting Streamlit.
 
 If `xgb_model.joblib` cannot be loaded, open it in the environment where it was created and export the native Booster there:
 

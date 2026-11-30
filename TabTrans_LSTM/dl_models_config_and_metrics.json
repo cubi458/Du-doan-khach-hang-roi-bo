@@ -1,0 +1,83 @@
+{
+    "dataset_info": {
+        "total_samples": 7043,
+        "train_samples": 5634,
+        "test_samples": 1409,
+        "cat_cols": [
+            "Gender",
+            "Senior Citizen",
+            "Partner",
+            "Dependents",
+            "Phone Service",
+            "Multiple Lines",
+            "Internet Service",
+            "Online Security",
+            "Online Backup",
+            "Device Protection",
+            "Tech Support",
+            "Streaming TV",
+            "Streaming Movies",
+            "Contract",
+            "Paperless Billing",
+            "Payment Method"
+        ],
+        "num_cols": [
+            "Tenure Months",
+            "Monthly Charges",
+            "Total Charges"
+        ],
+        "category_counts": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            3,
+            3,
+            3,
+            3,
+            3,
+            3,
+            3,
+            3,
+            3,
+            2,
+            4
+        ]
+    },
+    "models": {
+        "TabTransformer": {
+            "weights_file": "tabtransformer_weights.pth",
+            "hyperparameters": {
+                "dim": 16,
+                "depth": 1,
+                "heads": 4,
+                "dropout": 0.2
+            },
+            "best_threshold": 0.5273,
+            "metrics": {
+                "AUC_ROC": 0.8406,
+                "Accuracy": 0.763,
+                "Precision_Churn": 0.5376,
+                "Recall_Churn": 0.7647,
+                "F1_Churn": 0.6313
+            }
+        },
+        "Tabular_BiLSTM": {
+            "weights_file": "tabular_lstm_weights.pth",
+            "hyperparameters": {
+                "emb_dim": 16,
+                "hidden_dim": 32,
+                "dropout": 0.3
+            },
+            "best_threshold": 0.5643,
+            "metrics": {
+                "AUC_ROC": 0.8546,
+                "Accuracy": 0.7587,
+                "Precision_Churn": 0.5298,
+                "Recall_Churn": 0.8075,
+                "F1_Churn": 0.6398
+            }
+        }
+    }
+}

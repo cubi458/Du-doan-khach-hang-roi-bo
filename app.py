@@ -7,6 +7,7 @@ import joblib
 import pandas as pd
 import streamlit as st
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
+from deep_learning import CAT_COLUMNS, NUM_COLUMNS, load_neural_bundle, predict_churn
 
 
 ROOT = Path(__file__).resolve().parent
@@ -102,7 +103,7 @@ st.set_page_config(
 )
 
 with st.sidebar:
-    language = st.selectbox("Language / Ngôn ngữ", ["English", "Tiếng Việt"], index=0)
+    language = st.selectbox("Language / Ngôn ngữ", ["English", "Tiếng Việt"], index=1)
 
 
 def tr(text: str) -> str:
@@ -283,6 +284,22 @@ def extract_actual_labels(frame: pd.DataFrame) -> pd.Series | None:
 
 models, load_errors = load_models()
 
+
+@st.cache_resource(show_spinner="Loading Transformer and LSTM…")
+def load_deep_models() -> dict[str, Any]:
+    return load_neural_bundle()
+
+
+neural_bundle = None
+neural_error = ""
+try:
+    neural_bundle = load_deep_models()
+except ModuleNotFoundError as exc:
+    missing_module = exc.name or "required package"
+    neural_error = f"Missing dependency: {missing_module}"
+except Exception as exc:
+    neural_error = str(exc)
+
 st.markdown(
     f"""
     <div class="hero">
@@ -304,8 +321,97 @@ if load_errors:
             else:
                 st.error(f"**{name}:** {tr('Could not load model:')} {error}")
 
+st.markdown("### Dự đoán bằng Transformer & LSTM" if language != "English" else "### Predict with Transformer & LSTM")
+st.caption(
+    "Nhập thông tin khách hàng để xem xác suất rời mạng và nhãn phân loại." if language != "English"
+    else "Enter customer details to see the churn probability and predicted class."
+)
+
+if neural_bundle is None:
+    if "Missing dependency: torch" in neural_error:
+        st.warning(
+            "Môi trường đang chạy chưa cài PyTorch. Cài bằng `python -m pip install -r requirements.txt` rồi khởi động lại Streamlit. Nếu dùng Streamlit Cloud, hãy đẩy `requirements.txt` lên nhánh triển khai và Reboot app." if language != "English"
+            else "PyTorch is missing from this app environment. Run `python -m pip install -r requirements.txt` and restart Streamlit. On Streamlit Cloud, push `requirements.txt` to the deployed branch and reboot the app."
+        )
+        st.code("python -m pip install -r requirements.txt", language="bash")
+    elif "Missing dependency: tab_transformer_pytorch" in neural_error:
+        st.warning(
+            "Thiếu package tab-transformer-pytorch. Hãy triển khai commit mới có `requirements.txt` rồi Reboot app." if language != "English"
+            else "The tab-transformer-pytorch package is missing. Deploy the commit containing the updated `requirements.txt`, then reboot the app."
+        )
+    else:
+        st.warning(
+            ("Không tải được mô hình deep learning: " if language != "English" else "Could not load deep learning models: ")
+            + neural_error
+        )
+else:
+    model_options = list(neural_bundle["models"])
+    picked_dl_model = st.selectbox(
+        "Chọn mô hình" if language != "English" else "Choose a model",
+        model_options,
+        key="dl_model_choice",
+    )
+    metrics = neural_bundle["metrics"][picked_dl_model]
+    metric_cols = st.columns(4)
+    metric_labels = [
+        ("AUC_ROC", "AUC-ROC"),
+        ("Accuracy", "Độ chính xác"),
+        ("Precision_Churn", "Precision churn"),
+        ("Recall_Churn", "Recall churn"),
+    ]
+    for col, (key, vi_label) in zip(metric_cols, metric_labels):
+        col.metric(vi_label if language != "English" else key.replace("_", " "), f"{metrics[key]:.1%}")
+
+    with st.form("deep_learning_churn_input"):
+        st.markdown("#### Thông tin dịch vụ" if language != "English" else "#### Customer and service details")
+        record: dict[str, Any] = {}
+        feature_cols = st.columns(4)
+        for index, (feature, choices) in enumerate(zip(CAT_COLUMNS, neural_bundle["categories"])):
+            label = feature if language == "English" else FEATURE_LABELS_VI.get(canonical_feature(feature), feature)
+            with feature_cols[index % len(feature_cols)]:
+                record[feature] = st.selectbox(label, choices, key=f"dl_cat_{index}")
+
+        st.markdown("#### Phí và thời gian sử dụng" if language != "English" else "#### Tenure and charges")
+        for index, feature in enumerate(NUM_COLUMNS):
+            label = feature if language == "English" else FEATURE_LABELS_VI.get(canonical_feature(feature), feature)
+            with feature_cols[index]:
+                record[feature] = st.number_input(
+                    label,
+                    min_value=0.0,
+                    value=0.0,
+                    step=1.0 if feature == "Tenure Months" else 5.0,
+                    key=f"dl_num_{index}",
+                )
+        submitted_dl = st.form_submit_button(
+            "Dự đoán churn" if language != "English" else "Predict churn",
+            type="primary",
+            use_container_width=True,
+        )
+
+    if submitted_dl:
+        try:
+            probability, predicted_class, threshold = predict_churn(neural_bundle, picked_dl_model, record)
+            result_cols = st.columns([1, 2])
+            result_cols[0].metric(
+                "Khả năng rời đi" if language != "English" else "Churn probability",
+                f"{probability:.1%}",
+            )
+            if predicted_class == 1:
+                result_cols[1].error("Có khả năng rời mạng (Churn)" if language != "English" else "Predicted: Churn")
+            else:
+                result_cols[1].success("Có khả năng tiếp tục sử dụng (Not churn)" if language != "English" else "Predicted: Not churn")
+            st.progress(probability, text=(
+                f"Ngưỡng phân loại: {threshold:.1%}" if language != "English"
+                else f"Classification threshold: {threshold:.1%}"
+            ))
+        except Exception as exc:
+            st.error(("Không thể dự đoán: " if language != "English" else "Prediction failed: ") + str(exc))
+
 if not models:
-    st.error(tr("No model could be loaded. Install the packages in `requirements.txt` and keep the three `.joblib` files beside `app.py`."))
+    if neural_bundle is None:
+        st.error(tr("No model could be loaded. Install the packages in `requirements.txt` and keep the three `.joblib` files beside `app.py`."))
+    else:
+        st.info("Các mô hình cổ điển chưa tải được; phần dự đoán Transformer/LSTM ở trên vẫn dùng được." if language != "English" else "The classic models did not load; the Transformer/LSTM demo above is available.")
     st.stop()
 
 summary = st.columns(3)
