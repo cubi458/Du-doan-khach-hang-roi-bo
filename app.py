@@ -8,6 +8,7 @@ import joblib
 import numpy as np
 import pandas as pd
 import streamlit as st
+import altair as alt
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
 from deep_learning import (
     CAT_COLUMNS,
@@ -319,6 +320,38 @@ def is_churn_class(value: Any) -> bool:
         return float(text) == 1.0
     except ValueError:
         return False
+
+
+def render_vertical_model_chart(frame: pd.DataFrame) -> None:
+    """Draw vertical stacked bars with readable horizontal model labels."""
+    chart_data = frame.copy()
+    chart_data.index = chart_data.index.map(str)
+    model_names = chart_data.index.tolist()
+    chart_data.index.name = "Model"
+    long_data = chart_data.reset_index().melt(
+        id_vars="Model", var_name="Metric", value_name="Value"
+    )
+    chart = (
+        alt.Chart(long_data)
+        .mark_bar()
+        .encode(
+            x=alt.X(
+                "Model:N",
+                sort=model_names,
+                title=None,
+                axis=alt.Axis(labelAngle=0, labelOverlap=False, labelLimit=240, labelPadding=8),
+            ),
+            y=alt.Y("Value:Q", title=None, stack="zero"),
+            color=alt.Color("Metric:N", title=None, legend=alt.Legend(orient="bottom")),
+            tooltip=[
+                alt.Tooltip("Model:N", title="Model"),
+                alt.Tooltip("Metric:N", title="Metric"),
+                alt.Tooltip("Value:Q", title="Value", format=".3f"),
+            ],
+        )
+        .properties(height=max(300, min(520, 55 * len(model_names) + 80)))
+    )
+    st.altair_chart(chart, use_container_width=True)
 
 
 def score_classic_csv(model: Any, frame: pd.DataFrame) -> pd.DataFrame:
@@ -799,7 +832,7 @@ if mode == tr("Single record"):
                 if probability_columns:
                     chart = result_frame.set_index("Model")[probability_columns]
                     chart.rename(columns=translated_columns, inplace=True)
-                    st.bar_chart(chart, use_container_width=True)
+                    render_vertical_model_chart(chart)
 
 else:
     st.subheader(tr("Score a CSV file"))
@@ -951,7 +984,8 @@ else:
                         })
                     st.subheader(tr("Prediction overview"))
                     st.metric(tr("Rows processed"), f"{len(batch):,}")
-                    st.bar_chart(pd.DataFrame(chart_rows).set_index(tr("Model")), use_container_width=True)
+                    class_chart = pd.DataFrame(chart_rows).set_index(tr("Model"))
+                    render_vertical_model_chart(class_chart)
 
                 st.subheader(tr("Model self-evaluation"))
                 if actual_labels is None:
@@ -968,7 +1002,7 @@ else:
                         "F1 (class 1)": tr("F1 (class 1)"),
                     })
                     st.dataframe(evaluation_display.style.format("{:.1%}"), use_container_width=True)
-                    st.bar_chart(evaluation, use_container_width=True)
+                    render_vertical_model_chart(evaluation)
         except Exception as exc:
             st.error(f"{tr('Could not read CSV:')} {exc}")
 
