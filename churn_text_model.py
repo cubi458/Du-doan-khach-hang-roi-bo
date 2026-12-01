@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Callable, Sequence
 import os
@@ -12,10 +13,11 @@ import pandas as pd
 
 
 ROOT = Path(__file__).resolve().parent
-MODEL_ROOT = ROOT / "churn_model"
+MODEL_ROOT = ROOT / "BERT"
 MODEL_PATH = MODEL_ROOT / "model.pth"
 CONFIG_PATH = MODEL_ROOT / "config.json"
 PREPROCESS_PATH = MODEL_ROOT / "preprocess.joblib"
+INPUT_METADATA_PATH = ROOT / "Logreg_n_SVM" / "model_metadata.json"
 
 
 def load_churn_text_bundle(input_features: Sequence[str]) -> dict[str, Any]:
@@ -28,6 +30,8 @@ def load_churn_text_bundle(input_features: Sequence[str]) -> dict[str, Any]:
         raise FileNotFoundError("Missing churn model files: " + ", ".join(missing))
 
     preprocessor = joblib.load(PREPROCESS_PATH)
+    with INPUT_METADATA_PATH.open(encoding="utf-8") as file:
+        input_metadata = json.load(file)
     tokenizer = preprocessor["tokenizer"]
     labels = {int(key): str(value) for key, value in preprocessor["labels"].items()}
     threshold = float(preprocessor["threshold"])
@@ -68,6 +72,7 @@ def load_churn_text_bundle(input_features: Sequence[str]) -> dict[str, Any]:
         "threshold": threshold,
         "max_length": max_length,
         "input_features": list(input_features),
+        "categorical_options": input_metadata.get("categorical_options", {}),
     }
 
 
@@ -91,17 +96,89 @@ def _feature_texts(bundle: dict[str, Any], frame: pd.DataFrame) -> list[str]:
     rows = frame.loc[:, columns].copy()
     rows.columns = features
 
-    def render(value: Any) -> str:
-        if pd.isna(value) or str(value).strip() == "":
-            return "unknown"
-        if isinstance(value, (float, np.floating)):
-            return format(float(value), ".8g")
-        return str(value).strip()
+    # Decode ordinal category codes when a model-ready CSV is uploaded. The
+    # training notebook was fitted on the corresponding readable category text.
+    category_options = bundle.get("categorical_options", {})
+    for feature, choices in category_options.items():
+        if feature not in rows:
+            continue
+        converted = []
+        for value in rows[feature]:
+            if pd.isna(value) or str(value).strip() == "":
+                converted.append(np.nan)
+                continue
+            label = str(value).strip()
+            matched = next((choice for choice in choices if str(choice).casefold() == label.casefold()), None)
+            if matched is None:
+                code = pd.to_numeric(pd.Series([label]), errors="coerce").iloc[0]
+                if pd.notna(code) and float(code).is_integer() and 0 <= int(code) < len(choices):
+                    matched = choices[int(code)]
+            converted.append(str(matched) if matched is not None else label)
+        rows[feature] = converted
 
-    return [
-        " ".join(f"{feature}: {render(value)}" for feature, value in zip(features, row))
-        for row in rows.itertuples(index=False, name=None)
-    ]
+    def value_of(row: pd.Series, name: str, default: Any = "") -> Any:
+        value = row.get(name, default)
+        return default if pd.isna(value) or str(value).strip() == "" else value
+
+    def is_yes(value: Any) -> bool:
+        return str(value).strip().casefold() in {"yes", "1", "true"}
+
+    def number(row: pd.Series, name: str, default: float = 0.0) -> float:
+        value = pd.to_numeric(pd.Series([value_of(row, name, default)]), errors="coerce").iloc[0]
+        return float(default if pd.isna(value) else value)
+
+    texts = []
+    for _, row in rows.iterrows():
+        gender = str(value_of(row, "Gender", "unknown")).strip().lower()
+        senior = "is a senior citizen" if is_yes(value_of(row, "Senior Citizen", "No")) else "is not a senior citizen"
+        partner = "has a partner" if is_yes(value_of(row, "Partner", "No")) else "does not have a partner"
+        dependents = "has dependents" if is_yes(value_of(row, "Dependents", "No")) else "does not have dependents"
+
+        tenure = int(number(row, "Tenure Months"))
+        phone = "has phone service" if is_yes(value_of(row, "Phone Service", "No")) else "does not have phone service"
+        multiple_lines = "with multiple lines" if is_yes(value_of(row, "Multiple Lines", "No")) else ""
+
+        internet = str(value_of(row, "Internet Service", "No")).strip()
+        if internet.casefold() != "no":
+            internet_desc = f"uses {internet} internet service"
+            addons = []
+            for column, phrase in (
+                ("Online Security", "online security"),
+                ("Online Backup", "online backup"),
+                ("Device Protection", "device protection"),
+                ("Tech Support", "tech support"),
+                ("Streaming TV", "streaming TV"),
+                ("Streaming Movies", "streaming movies"),
+            ):
+                if is_yes(value_of(row, column, "No")):
+                    addons.append(phrase)
+            if addons:
+                internet_desc += " with " + ", ".join(addons[:-1]) + (
+                    " and " + addons[-1] if len(addons) > 1 else addons[0]
+                )
+        else:
+            internet_desc = "does not have internet service"
+
+        contract = str(value_of(row, "Contract", "month-to-month")).strip().lower()
+        paperless = "uses paperless billing" if is_yes(value_of(row, "Paperless Billing", "No")) else "does not use paperless billing"
+        payment = str(value_of(row, "Payment Method", "unknown method")).strip().lower()
+
+        monthly = number(row, "Monthly Charges")
+        total = number(row, "Total Charges")
+        charges_per_month = total / tenure if tenure > 0 else monthly
+        monthly_ratio = monthly / charges_per_month if charges_per_month > 0 else 1.0
+
+        # Match serialize_customer_v2 in customer-churn-BERT.ipynb.
+        texts.append(
+            f"This customer is a {gender} who {senior}, {partner}, and {dependents}. "
+            f"The customer has been with the company for {tenure} months, {phone} {multiple_lines}, and {internet_desc}. "
+            f"They are on a {contract} contract, {paperless}, and pay via {payment} with "
+            f"monthly charges of ${round(monthly, 2)}, average charges per month of ${round(charges_per_month, 2)}, "
+            f"ratio of monthly charges to average of {round(monthly_ratio, 2)}, "
+            f"and accumulated total charges of ${round(total, 2)}."
+        )
+
+    return texts
 
 
 def predict_churn_text_batch(

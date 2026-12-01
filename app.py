@@ -830,8 +830,8 @@ bert_churn_features = None
 bert_churn_error = ""
 if not logreg_svm_metadata:
     bert_churn_error = "Input feature metadata is unavailable."
-elif not all((ROOT / "churn_model" / name).exists() for name in ("config.json", "model.pth", "preprocess.joblib")):
-    bert_churn_error = "Missing one or more files in churn_model/."
+elif not all((ROOT / "BERT" / name).exists() for name in ("config.json", "model.pth", "preprocess.joblib")):
+    bert_churn_error = "Missing one or more files in BERT/."
 else:
     bert_churn_features = list(logreg_svm_metadata["raw_input_features"])
 

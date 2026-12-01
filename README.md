@@ -8,7 +8,7 @@ It also includes the three classic classifiers:
 - `rf_model.joblib` — Random Forest
 - `lgb_model.joblib` — LightGBM
 
-The fine-tuned BERT churn classifier is loaded from `churn_model/` (`config.json`, `model.pth`, and `preprocess.joblib`). It uses the raw input columns in `Logreg_n_SVM/model_metadata.json`, serializing each row as `Feature: value` text before tokenization.
+The fine-tuned BERT churn classifier is loaded from `BERT/` (`config.json`, `model.pth`, and `preprocess.joblib`). It uses the raw input columns in `Logreg_n_SVM/model_metadata.json`, serializing each row as `Feature: value` text before tokenization.
 
 If `xgb_model.json` is present, the demo loads it instead of `xgb_model.joblib`. XGBoost's native JSON format is preferable when moving a model between environments.
 
@@ -29,7 +29,7 @@ The classic model files do not contain a separate preprocessing pipeline, so the
 
 ## Publish the web demo
 
-Deploy this repository as a Streamlit app with `app.py` as the entry point. Include the `TabTrans_LSTM/`, `Logreg_n_SVM/`, `churn_model/`, and all model artifacts in the deployed project. Streamlit Cloud (or another Streamlit host) installs dependencies from `requirements.txt`.
+Deploy this repository as a Streamlit app with `app.py` as the entry point. Include the `TabTrans_LSTM/`, `Logreg_n_SVM/`, `BERT/`, and all model artifacts in the deployed project. Streamlit Cloud (or another Streamlit host) installs dependencies from `requirements.txt`.
 
 After changing `requirements.txt`, push the updated file to the deployed branch and reboot/redeploy the app so the host rebuilds its Python environment. For local setup, run `python -m pip install -r requirements.txt` before starting Streamlit.
 
